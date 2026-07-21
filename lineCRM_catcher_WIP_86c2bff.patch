@@ -1,0 +1,469 @@
+diff --git a/friend_listener.py b/friend_listener.py
+index fcdbbe2..b94644d 100755
+--- a/friend_listener.py
++++ b/friend_listener.py
+@@ -14,6 +14,7 @@ import logging
+ import os
+ import random
+ import re
++import shutil
+ import subprocess
+ import sys
+ import time
+@@ -67,6 +68,10 @@ RUNTIME_FLAGS = {
+     "unread_stuck_alert_sent": False,
+     "stray_close_fail_count": 0,
+     "stray_close_fail_alert_sent": False,
++    "ocr_empty_rounds": 0,
++    "ocr_empty_alert_sent": False,
++    "ollama_fail_rounds": 0,
++    "ollama_fail_alert_sent": False,
+ }
+ 
+ _BASE = {
+@@ -557,6 +562,11 @@ def capture_window(win: dict) -> tuple[Path, np.ndarray] | None:
+     img = cv2.imread(str(path))
+     if img is None:
+         return None
++    # OCR 降級守門：截圖太暗（平均亮度 < 15）→ 視窗可能最小化或被遮蓋，不回傳
++    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
++    if gray.mean() < 15:
++        logging.warning("[capture] window %s too dark (mean=%.1f), likely minimized/occluded", wid, gray.mean())
++        return None
+     return path, img
+ 
+ 
+@@ -1677,18 +1687,26 @@ def venue_answer_for_text(text: str, contact_key: str = "", try_llm: bool = True
+         if ai_reply:
+             logging.info("[venue_ai] reply_len=%d", len(ai_reply))
+             RUNTIME_FLAGS["last_reply_source"] = "ollama"
++            # Ollama 活著 → 重置失敗計數
++            RUNTIME_FLAGS["ollama_fail_rounds"] = 0
++            RUNTIME_FLAGS["ollama_fail_alert_sent"] = False
+             return ai_reply
+     except Exception as exc:
+         logging.warning("[venue_ai] exception: %s", exc)
++    # Ollama 離線 / 逾時 / 例外 → 標記 ollama_fail，讓上層追蹤累計失敗
++    RUNTIME_FLAGS["last_reply_source"] = "ollama_fail"
+     return ""
+ 
+ 
++# 引擎預設一律中性：這裡的文案會被「沒設 polite_greetings 的 pack」直接送到客人面前。
++# 客戶專屬話術請寫進各 pack 的 config.json（咖啡/美業/團購都已自備），不要寫回這裡。
++# （原本這組寫死咖啡話術，導致羽球館 pack 會回「想來杯只屬於你的咖啡」。）
+ _DEFAULT_GREETINGS = [
+     "謝謝你的訊息 😊 有需要都可以跟我說～",
+-    "收到～ 祝你有美好的一天 ☕",
+-    "謝謝你 🙏 想了解咖啡、送禮、客製，我都在這裡幫你！",
+-    "哈囉～ 有什麼想喝的、想送的，都可以聊聊 😊",
+-    "感謝你的訊息 ☕ 隨時想來杯只屬於你的咖啡，跟我說一聲就好！",
++    "收到～ 祝你有美好的一天！有需要隨時找我 😊",
++    "謝謝你 🙏 有任何問題都可以直接問我！",
++    "哈囉～ 想了解什麼都可以跟我說 😊",
++    "感謝你的訊息 🙏 需要協助隨時告訴我～",
+ ]
+ 
+ 
+@@ -2385,6 +2403,7 @@ def deep_open_unread_chat(
+     # 認出發話人：是會員就私訊本人；operator/admin 或查無 → 不私訊（交 admin）
+     sender_name = ""
+     member = None
++    sender_from_personal_chat = False  # 1對1私訊用標題認出人（非 OCR 發話人名）
+     if accepted:
+         sender_name = anchored_sender
+         try:
+@@ -2392,14 +2411,15 @@ def deep_open_unread_chat(
+             if sender_name:
+                 member = find_member(sender_name)
+             # 1對1私訊：訊息旁沒有發話人名（群組才有）→ 認不出時用「視窗對象名」
+-            # （標題如「DearFly｜夥伴｜P009」，取第一段）當發話人，讓私訊也能接龍。
++            # （標題如「DearFly｜夥伴｜P009」或單純「Helen」）當發話人，讓私訊也能接龍。
+             if not member and preferred_title and preferred_title != "LINE":
+                 _alt = re.split(r"[｜|]", preferred_title)[0].strip()
+-                if _alt and _alt != preferred_title:  # 標題含｜＝1對1格式，非群組
++                if _alt:
+                     _m2 = find_member(_alt)
+                     if _m2:
+                         sender_name = _alt
+                         member = _m2
++                        sender_from_personal_chat = True
+                         logging.info("[sender] 1對1私訊用視窗對象名認人 title=%r → %s", preferred_title, _alt)
+         except Exception as exc:
+             logging.warning("[sender] lookup exception: %s", exc)
+@@ -2421,9 +2441,9 @@ def deep_open_unread_chat(
+     if accepted and member and (dm_plan.message_type == "booking" or is_groupbuy):
+         try:
+             grp_name = deep_event.window or event.window
+-            # 1對1私訊接龍：視窗是對象名（含｜）不是群名 → 訂 config 指定的主團購群，
++            # 1對1私訊接龍：視窗是對象名（含｜或單純人名）不是群名 → 訂 config 指定的主團購群，
+             # 沒設就取 sessions 第一個群；讓客人私訊直接下單也能對到團。
+-            if is_groupbuy and grp_name and re.search(r"[｜|]", grp_name):
++            if is_groupbuy and grp_name and (re.search(r"[｜|]", grp_name) or sender_from_personal_chat):
+                 _cfg = load_cfg()
+                 _main = str(_cfg.get("default_groupbuy_group") or "").strip()
+                 if not _main:
+@@ -2582,11 +2602,14 @@ def deep_open_unread_chat(
+ 
+ 
+ def scan_once(deep_open: bool = False, scan_direction: str = "up", reply_text: str = "") -> list[InboxEvent]:
++    t0 = time.time()
+     routes = load_routes()
+     events: list[InboxEvent] = []
+     seen_events = load_seen_events()
+     seen_changed = False
+     deep_done = False
++    ocr_green_total = 0    # OCR 降級：本輪看到的綠點總數
++    ocr_text_hits = 0      # OCR 降級：本輪有掃出文字的綠點數
+     screen_capture = capture_fullscreen()
+     if screen_capture:
+         _, screen_img = screen_capture
+@@ -2705,11 +2728,14 @@ def scan_once(deep_open: bool = False, scan_direction: str = "up", reply_text: s
+                 reason = unread_badge_skip_reason(img, badge)
+                 logging.info("[event] skip non-unread green circle reason=%s badge=%s", reason, asdict(badge))
+                 continue
++            ocr_green_total += 1
+             row_img = crop_row_near_badge(img, badge)
+             row_path = TMP_DIR / f"row_{badge.x}_{badge.y}.png"
+             cv2.imwrite(str(row_path), row_img)
+             items = ocr_run(row_path)
+             row_text = join_ocr_text(items)
++            if row_text:
++                ocr_text_hits += 1
+             if not row_text:
+                 logging.info("[event] skip empty row near badge=%s", asdict(badge))
+                 if deep_open and not deep_done:
+@@ -2844,9 +2870,81 @@ def scan_once(deep_open: bool = False, scan_direction: str = "up", reply_text: s
+             break
+     if seen_changed:
+         save_seen_events(seen_events)
++    # ── OCR 降級守門：有綠點但沒掃出任何文字 → 累計輪數，3 輪後通知 admin ──
++    if ocr_green_total > 0 and ocr_text_hits == 0:
++        RUNTIME_FLAGS["ocr_empty_rounds"] += 1
++        logging.warning("[ocr_guard] 有綠點(%d 個)但本輪 OCR 全空，累計 %d/3 輪", ocr_green_total, RUNTIME_FLAGS["ocr_empty_rounds"])
++    else:
++        RUNTIME_FLAGS["ocr_empty_rounds"] = 0
++        RUNTIME_FLAGS["ocr_empty_alert_sent"] = False
++    if RUNTIME_FLAGS["ocr_empty_rounds"] >= 3 and not RUNTIME_FLAGS["ocr_empty_alert_sent"]:
++        cfg = load_cfg()
++        targets = resolve_notify_targets_for(cfg, "tech")
++        if targets:
++            msg = (f"⚠️ OCR 持續異常：連續 {RUNTIME_FLAGS['ocr_empty_rounds']} 輪偵測到綠點"
++                   f"但畫面辨識不到任何文字，可能 LINE 視窗被遮蓋、解析度改變或螢幕休眠。")
++            for t in targets:
++                send_member_dm(t, msg)
++            RUNTIME_FLAGS["ocr_empty_alert_sent"] = True
++            logging.info("[ocr_guard] 通知 admin OCR 異常")
++    # ── Ollama 降級守門：本輪有 ollama_fail → 累計 → 連續 3 輪通知 admin ──
++    _ollama_failed_this_round = RUNTIME_FLAGS.get("last_reply_source") == "ollama_fail"
++    if _ollama_failed_this_round:
++        RUNTIME_FLAGS["ollama_fail_rounds"] = RUNTIME_FLAGS.get("ollama_fail_rounds", 0) + 1
++        logging.warning("[ollama_guard] Ollama 失敗，累計 %d/3 輪", RUNTIME_FLAGS["ollama_fail_rounds"])
++    if RUNTIME_FLAGS.get("ollama_fail_rounds", 0) >= 3 and not RUNTIME_FLAGS.get("ollama_fail_alert_sent"):
++        cfg = load_cfg()
++        targets = resolve_notify_targets_for(cfg, "tech")
++        if targets:
++            msg = (f"🟡 Ollama（qwen2.5:7b）連續 {RUNTIME_FLAGS['ollama_fail_rounds']} 輪呼叫失敗，"
++                   f"可能模型未啟動或 GPU 資源不足。第①②層(RAG關鍵字/語意)仍正常運作，"
++                   f"但客人開放式閒聊會走 holding + 促銷兜底。")
++            for t in targets:
++                send_member_dm(t, msg)
++            RUNTIME_FLAGS["ollama_fail_alert_sent"] = True
++            logging.info("[ollama_guard] 通知 admin Ollama 異常")
++    # ── 效能觀測 + DB 備份 ──
++    elapsed = time.time() - t0
++    logging.info("[perf] 本輪 %.2fs  events=%d  windows=%d  green_ocr=%d/%d",
++                 elapsed, len(events), len(wins), ocr_text_hits, ocr_green_total)
++    if events:
++        _backup_db_if_needed()
+     return events
+ 
+ 
++def _backup_db_if_needed() -> None:
++    """檢查 groupbuy.db 是否變更 → 自動備份到 data/backups/，保留最近 30 天。"""
++    db_path_str = os.environ.get("LINECRM_SIGNUP_DB") or os.environ.get("LINECRM_DB")
++    if not db_path_str:
++        return
++    db_path = Path(db_path_str)
++    if not db_path.exists():
++        return
++    backup_dir = db_path.parent / "backups"
++    try:
++        backup_dir.mkdir(parents=True, exist_ok=True)
++        mtime = db_path.stat().st_mtime
++        # 找最近一次備份的時間戳，沒變就不重複備
++        existing = sorted(backup_dir.glob("groupbuy_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
++        if existing and abs(existing[0].stat().st_mtime - mtime) < 5:
++            return
++        ts = datetime.fromtimestamp(mtime).strftime("%Y%m%d_%H%M%S")
++        dest = backup_dir / f"groupbuy_{ts}.db"
++        shutil.copy2(str(db_path), str(dest))
++        logging.info("[backup] DB 備份 → %s", dest.name)
++        # 清理 30 天前的備份
++        cutoff = time.time() - 30 * 86400
++        for old in backup_dir.glob("groupbuy_*.db"):
++            try:
++                if old.stat().st_mtime < cutoff:
++                    old.unlink()
++                    logging.info("[backup] 清理舊備份 → %s", old.name)
++            except OSError:
++                pass
++    except Exception as exc:
++        logging.warning("[backup] DB 備份失敗: %s", exc)
++
++
+ def main() -> int:
+     parser = argparse.ArgumentParser(description="LINE CRM Catcher dry-run listener")
+     parser.add_argument("--once", action="store_true", help="scan once and exit")
+diff --git a/migrate_new_mac.sh b/migrate_new_mac.sh
+index 809f8c0..767ebb3 100755
+--- a/migrate_new_mac.sh
++++ b/migrate_new_mac.sh
+@@ -28,12 +28,15 @@ lineCRM_catcher/.venv/bin/python3 -c "import cv2, Vision, numpy; print('  ✅ 
+ 
+ cat <<'MANUAL'
+ 
+-═══ 自動部分完成！剩 4 件手動（腳本代不了）═══
++═══ 自動部分完成！剩 6 件手動（腳本代不了）═══
+   1. 登入 LINE app（要監聽的帳號）
+   2. 系統設定 → 隱私權與安全性 → 螢幕錄製 + 輔助使用 → 都勾「Terminal」
+   3. 拷 光碼CRM/members.db（舊機 AirDrop 過來；git 沒帶，因含好友名單）
+      —— 或不拷，改在新機跑 scan_members.py 重掃好友重建
+   4. 拷整個 羽球館CRM/ 資料夾（沒上 GitHub，舊機拷過來）—— 只做咖啡可略過
++  5. 拷整個 groupbuy_CRM/ 資料夾（同樣沒上 GitHub，且有未 commit 的改動）
++  6. 拷 _搬機備份/ 資料夾 → 裡面有引擎未 commit 改動的 patch，
++     還原步驟看 _搬機備份/README_還原步驟.md（上面的 git clone 帶不到）
+ 
+ 都好後測試：
+   cd ~/Desktop/projects/code/光碼CRM
+diff --git a/watchdog.py b/watchdog.py
+index 7e95447..2e62d41 100644
+--- a/watchdog.py
++++ b/watchdog.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""watchdog.py — 獨立進程，偵測 friend_listener.py 的 --loop 主迴圈是否卡死/掛掉。
++"""watchdog.py — 獨立進程，三項健康檢查：主迴圈存活 / Ollama 服務 / 磁碟空間。
+ 
+ 跟 friend_listener.py 內建的「未讀卡住」機制（check_unread_stuck）不同：
+ 這支必須是獨立進程，因為如果主 loop 本身掛了，loop 內部的任何檢查都不會被執行到。
+@@ -8,9 +8,10 @@
+ terminal 跑；env var 由呼叫端的 pack listener 設定好，這支只讀不改）：
+     LINECRM_CFG_FILE=.../config.json python watchdog.py
+ 
+-原理：讀 state/status.json 的 ts 欄位（主 loop 每輪 scan_once 都會更新），
+-若超過 config loop_dead_alert_minutes 分鐘沒更新 → DM 通知對象。
+-config 未設或設 0 = 關閉，預設不影響任何 pack。
++原理：
++  1. loop 存活：讀 state/status.json 的 ts，超過 config loop_dead_alert_minutes 分鐘沒更新 → DM
++  2. Ollama：連線 http://localhost:11434/api/tags，連續失敗 3 次 → DM
++  3. 磁碟：檢查 ocr_archive / logs 目錄大小 + 總剩餘空間，超過閾值 → DM
+ """
+ 
+ from __future__ import annotations
+@@ -18,17 +19,43 @@ from __future__ import annotations
+ import argparse
+ import json
+ import logging
++import os
++import re
++import shutil
+ import time
++import urllib.request
+ from datetime import datetime
++from pathlib import Path
+ 
+ from friend_listener import STATE_DIR, load_cfg, resolve_notify_targets_for, send_member_dm
+ 
+ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+ 
+ STATUS_PATH = STATE_DIR / "status.json"
++BASE_DIR = Path(__file__).resolve().parent
++OCR_ARCHIVE = BASE_DIR / "ocr_archive"
++LOG_DIR = BASE_DIR / "logs"
+ 
++# ── 磁碟閾值 ──
++DISK_MIN_FREE_GB = 2.0          # 總可用空間低於此值 → 警告
++DISK_MIN_FREE_PCT = 5.0         # 可用空間低於此百分比 → 警告
++OCR_ARCHIVE_WARN_MB = 500       # ocr_archive 超過此值 → 警告＋建議清 7 天前
++LOG_WARN_MB = 100               # logs 目錄超過此值 → 警告
+ 
+-def check_once(alert_sent: dict) -> None:
++
++def _send_tech_alert(cfg: dict, msg: str) -> bool:
++    targets = resolve_notify_targets_for(cfg, "tech")
++    if not targets:
++        logging.warning("[watchdog] 無技術通知對象可 DM: %s", msg[:60])
++        return False
++    for t in targets:
++        ok = send_member_dm(t, msg)
++        logging.info("[watchdog] DM target=%s sent=%s msg=%s", t, ok, msg[:60])
++    return True
++
++
++# ── 1. 主迴圈存活檢查 ───────────────────────────────────────────
++def check_loop_alive(alert_sent: dict) -> None:
+     cfg = load_cfg()
+     threshold_min = float(cfg.get("loop_dead_alert_minutes") or 0)
+     if threshold_min <= 0:
+@@ -43,31 +70,147 @@ def check_once(alert_sent: dict) -> None:
+         return
+     elapsed_min = (datetime.now() - ts).total_seconds() / 60.0
+     if elapsed_min < threshold_min:
+-        alert_sent["v"] = False
++        alert_sent["loop"] = False
+         return
+-    if alert_sent["v"]:
++    if alert_sent.get("loop"):
+         return
+-    targets = resolve_notify_targets_for(cfg, "tech")
+-    if not targets:
+-        logging.warning("[watchdog] loop 已 %.0f 分鐘無回應但無通知對象可 DM", elapsed_min)
++    msg = f"🟣 主監聽程式已經 {int(elapsed_min)} 分鐘沒有動靜，可能卡住或當機了，請檢查 LINE 視窗狀態。"
++    _send_tech_alert(cfg, msg)
++    alert_sent["loop"] = True
++
++
++# ── 2. Ollama 存活檢查 ──────────────────────────────────────────
++def _ping_ollama() -> bool:
++    try:
++        req = urllib.request.Request(
++            "http://localhost:11434/api/tags",
++            headers={"Content-Type": "application/json"},
++            method="GET",
++        )
++        with urllib.request.urlopen(req, timeout=10) as resp:
++            return resp.status == 200
++    except Exception:
++        return False
++
++
++def check_ollama_alive(alert_sent: dict, fail_count: list) -> None:
++    cfg = load_cfg()
++    # 只有啟用 Ollama 的 pack 才檢查（有設 ollama_timeout 或 semantic_router 其中一個）
++    if not (cfg.get("ollama_timeout") or cfg.get("semantic_router")):
++        return
++    if _ping_ollama():
++        fail_count[0] = 0
++        alert_sent["ollama"] = False
+         return
+-    msg = f"🟣 AI館長主程式已經 {int(elapsed_min)} 分鐘沒有動靜，可能卡住或當機了，請檢查。"
+-    for target in targets:
+-        ok = send_member_dm(target, msg)
+-        logging.info("[watchdog] loop_dead alert target=%s sent=%s", target, ok)
+-    alert_sent["v"] = True
++    fail_count[0] += 1
++    logging.warning("[watchdog] Ollama 無回應，累計 %d/3 次", fail_count[0])
++    if fail_count[0] >= 3 and not alert_sent.get("ollama"):
++        msg = (
++            f"🟡 Ollama（qwen2.5:7b）連續 {fail_count[0]} 次健康檢查失敗。"
++            f"可能模型未啟動或 GPU OOM。\n"
++            f"影響：第③層 LLM 兜底停擺；第①②層(RAG關鍵字/語意)仍正常。"
++        )
++        _send_tech_alert(cfg, msg)
++        alert_sent["ollama"] = True
++
++
++# ── 3. 磁碟空間檢查 ─────────────────────────────────────────────
++def _dir_size_mb(p: Path) -> float:
++    if not p.exists():
++        return 0.0
++    total = 0
++    for f in p.rglob("*"):
++        if f.is_file():
++            try:
++                total += f.stat().st_size
++            except OSError:
++                pass
++    return total / (1024 * 1024)
++
++
++def _percent_str(val: float, total: float) -> str:
++    return f"{val / total * 100:.0f}%" if total > 0 else "?"
+ 
+ 
++def check_disk(alert_sent: dict) -> None:
++    cfg = load_cfg()
++
++    # 總空間
++    try:
++        usage = shutil.disk_usage(str(BASE_DIR))
++        free_gb = usage.free / (1024 ** 3)
++        free_pct = usage.free / usage.total * 100
++    except Exception:
++        free_gb = 999
++        free_pct = 100
++
++    ocr_size = _dir_size_mb(OCR_ARCHIVE)
++    log_size = _dir_size_mb(LOG_DIR)
++    # 計算 ocr_archive 最早／最新的截圖日期（看目錄名）
++    ocr_days = 0
++    try:
++        ocr_dirs = sorted(
++            [d for d in OCR_ARCHIVE.iterdir() if d.is_dir()],
++            key=lambda d: d.name,
++        )
++        if ocr_dirs:
++            ocr_days = len(ocr_dirs)
++    except Exception:
++        pass
++
++    issues: list[str] = []
++
++    if free_gb < DISK_MIN_FREE_GB:
++        issues.append(f"總可用空間僅 {free_gb:.1f}GB（<{DISK_MIN_FREE_GB:.0f}GB）")
++    elif free_pct < DISK_MIN_FREE_PCT:
++        issues.append(f"總可用空間僅 {free_pct:.0f}%（<{DISK_MIN_FREE_PCT:.0f}%）")
++
++    if ocr_size > OCR_ARCHIVE_WARN_MB:
++        issues.append(
++            f"ocr_archive/ {ocr_size:.0f}MB（{ocr_days} 天份截圖），"
++            f"超過 {OCR_ARCHIVE_WARN_MB}MB。\n  建議：rm -rf ocr_archive/ 最舊的 7 天前目錄即可，"
++            f"截圖僅 debug 用，7 天前的沒人看。"
++        )
++
++    if log_size > LOG_WARN_MB:
++        issues.append(f"logs/ {log_size:.0f}MB（超過 {LOG_WARN_MB}MB），建議清舊的 comms_*.jsonl")
++
++    if not issues:
++        alert_sent["disk"] = False
++        return
++
++    if alert_sent.get("disk"):
++        return  # 已經報過，不重複
++
++    msg = (
++        f"💾 磁碟空間警示\n"
++        f"剩餘：{free_gb:.1f}GB（{free_pct:.0f}%）｜"
++        f"ocr_archive {ocr_size:.0f}MB｜logs {log_size:.0f}MB\n"
++        + "\n".join(f"• {i}" for i in issues)
++    )
++    _send_tech_alert(cfg, msg)
++    alert_sent["disk"] = True
++
++
++# ── 主迴圈 ─────────────────────────────────────────────────────
+ def main() -> int:
+-    parser = argparse.ArgumentParser(description="lineCRM_catcher 獨立 loop 存活監測")
++    parser = argparse.ArgumentParser(description="lineCRM_catcher 獨立健康監測")
+     parser.add_argument("--interval", type=float, default=300, help="檢查間隔秒數（預設300=5分鐘）")
+     parser.add_argument("--once", action="store_true", help="只檢查一次就結束（測試用）")
+     args = parser.parse_args()
+ 
+-    alert_sent = {"v": False}
+-    logging.info("[watchdog] 啟動，每 %.0f 秒檢查一次 %s", args.interval, STATUS_PATH)
++    alert_sent: dict = {}
++    ollama_fails: list = [0]
++
++    logging.info(
++        "[watchdog] 啟動，每 %.0f 秒檢查 (1)loop存活 (2)Ollama (3)磁碟 %s",
++        args.interval, STATUS_PATH,
++    )
++
+     while True:
+-        check_once(alert_sent)
++        check_loop_alive(alert_sent)
++        check_ollama_alive(alert_sent, ollama_fails)
++        check_disk(alert_sent)
+         if args.once:
+             break
+         time.sleep(args.interval)
